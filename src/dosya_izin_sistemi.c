@@ -7,8 +7,9 @@
  *           ./dosya_izin --demo   (hazir senaryolar)
  *
  * Tum denemeler erisim.log, reddedilenler ayrica basarisiz_erisimler.log
- * dosyasina yazilir.
+ * dosyasina yazilir. Menudeki degisiklikler sanal_disk.img dosyasinda saklanir.
  */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +32,10 @@
 #define LOG_DOSYASI           "erisim.log"
 #define BASARISIZ_LOG_DOSYASI "basarisiz_erisimler.log"
 
+#define DISK_DOSYASI "sanal_disk.img"
+#define DISK_GECICI  "sanal_disk.tmp"
+#define DISK_IMZA    "DIZ1"
+
 typedef enum { OKU, YAZ, CALISTIR } Islem;
 
 typedef struct {
@@ -50,6 +55,7 @@ typedef struct {
 /* Dosyanin meta verisi. Dosya adi burada degil, dizin girdisindedir. */
 typedef struct {
     int    no;
+    int    kullanimda;         /* 0 = bos inode */
     char   sahip[AD_UZUNLUK];
     char   grup[AD_UZUNLUK];
     int    izin;               /* 0..0777 sekizlik: owner|group|others */
@@ -74,6 +80,7 @@ static unsigned char blok_dolu[BLOK_SAYISI];
 
 static Kullanici kullanicilar[MAX_KULLANICI];
 static int kullanici_sayisi = 0, dosya_sayisi = 0;
+static int kalici = 0;         /* 1 ise degisiklikler diske yazilir */
 
 /* ------------------------------------------------------------------ */
 static const char *islem_adi(Islem i) {
@@ -191,19 +198,119 @@ static void kullanici_ekle(const char *ad, int root, int n, const char *g1, cons
     if (n > 1) strncpy(k->gruplar[1], g2, AD_UZUNLUK - 1);
 }
 
-static void dosya_ekle(const char *ad, const char *sahip, const char *grup,
-                       int izin, const char *icerik) {
-    int no = dosya_sayisi;                 /* silme yok: siradaki inode bos */
+/* Bos bir inode ve dizin girdisi ayirir; yer yoksa 0 doner */
+static int dosya_ekle(const char *ad, const char *sahip, const char *grup,
+                      int izin, const char *icerik) {
+    int no = 0;
+    while (no < MAX_DOSYA && inodelar[no].kullanimda) no++;
+    if (no == MAX_DOSYA) return 0;
+
     Inode *ino = &inodelar[no];
+    memset(ino, 0, sizeof *ino);
     ino->no = no;
-    strncpy(ino->sahip, sahip, AD_UZUNLUK - 1);
-    strncpy(ino->grup, grup, AD_UZUNLUK - 1);
+    snprintf(ino->sahip, AD_UZUNLUK, "%s", sahip);
+    snprintf(ino->grup, AD_UZUNLUK, "%s", grup);
     ino->izin = izin;
-    inode_yaz(ino, icerik);
-    strncpy(dizin[dosya_sayisi].ad, ad, AD_UZUNLUK - 1);
+    ino->degistirme = time(NULL);
+    if (!inode_yaz(ino, icerik)) return 0;
+    ino->kullanimda = 1;
+
+    memset(&dizin[dosya_sayisi], 0, sizeof dizin[0]);
+    snprintf(dizin[dosya_sayisi].ad, AD_UZUNLUK, "%s", ad);
     dizin[dosya_sayisi].inode_no = no;
     dosya_sayisi++;
     sb.bos_inode--;
+    return 1;
+}
+
+/* Harf, rakam, '.', '_' ve '-' ; en cok AD_UZUNLUK-1 karakter */
+static int ad_gecerli(const char *ad) {
+    size_t n = strlen(ad);
+    if (n == 0 || n >= AD_UZUNLUK || strcmp(ad, ".") == 0 || strcmp(ad, "..") == 0) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!isalnum((unsigned char)ad[i]) && !strchr("._-", ad[i])) return 0;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/*
+ * Kalici disk goruntusu: imza, dosya sayisi, dizin, inode tablosu, bloklar.
+ * Superblock ve bos blok haritasi yuklerken inode'lardan yeniden hesaplanir.
+ */
+static void disk_kaydet(void) {
+    if (!kalici) return;                   /* demo diske dokunmaz */
+    FILE *f = fopen(DISK_GECICI, "wb");
+    int ok = f != NULL;
+    if (ok) {
+        ok = fwrite(DISK_IMZA, 1, 4, f) == 4
+          && fwrite(&dosya_sayisi, sizeof dosya_sayisi, 1, f) == 1
+          && fwrite(dizin, sizeof dizin, 1, f) == 1
+          && fwrite(inodelar, sizeof inodelar, 1, f) == 1
+          && fwrite(bloklar, sizeof bloklar, 1, f) == 1;
+        if (fclose(f) != 0) ok = 0;
+    }
+    if (ok) {
+        remove(DISK_DOSYASI);              /* Windows'ta rename icin gerekli */
+        ok = rename(DISK_GECICI, DISK_DOSYASI) == 0;
+    }
+    if (!ok) printf("  ! Uyari: degisiklik diske kaydedilemedi.\n");
+}
+
+/* Yuklenen verinin tutarliligini denetler, sb ve blok haritasini kurar */
+static int disk_dogrula(void) {
+    int inode_goruldu[MAX_DOSYA] = {0};
+    if (dosya_sayisi < 0 || dosya_sayisi > MAX_DOSYA) return 0;
+    memset(blok_dolu, 0, sizeof blok_dolu);
+    sb.bos_blok = BLOK_SAYISI;
+    sb.bos_inode = MAX_DOSYA - dosya_sayisi;
+
+    for (int i = 0; i < dosya_sayisi; i++) {
+        int no = dizin[i].inode_no;
+        if (!memchr(dizin[i].ad, '\0', AD_UZUNLUK) || !ad_gecerli(dizin[i].ad)) return 0;
+        if (no < 0 || no >= MAX_DOSYA || inode_goruldu[no]++) return 0;
+
+        const Inode *ino = &inodelar[no];
+        if (ino->no != no || ino->kullanimda != 1) return 0;
+        if (!memchr(ino->sahip, '\0', AD_UZUNLUK) || !memchr(ino->grup, '\0', AD_UZUNLUK)) return 0;
+        if (ino->izin < 0 || ino->izin > 0777) return 0;
+        if (ino->boyut < 0 || ino->boyut > ICERIK_UZUNLUK - 1) return 0;
+        if (ino->blok_sayisi != (ino->boyut + BLOK_BOYUTU - 1) / BLOK_BOYUTU) return 0;
+        for (int j = 0; j < ino->blok_sayisi; j++) {
+            int b = ino->bloklar[j];
+            if (b < 0 || b >= BLOK_SAYISI || blok_dolu[b]) return 0;
+            blok_dolu[b] = 1;
+            sb.bos_blok--;
+        }
+    }
+    for (int no = 0; no < MAX_DOSYA; no++)
+        if (inodelar[no].kullanimda && !inode_goruldu[no]) return 0;
+    return 1;
+}
+
+/* 1: yuklendi, 0: disk yok, -1: disk bozuk */
+static int disk_yukle(void) {
+    FILE *f = fopen(DISK_DOSYASI, "rb");
+    if (!f) return 0;
+    char imza[4];
+    int ok = fread(imza, 1, 4, f) == 4 && memcmp(imza, DISK_IMZA, 4) == 0
+          && fread(&dosya_sayisi, sizeof dosya_sayisi, 1, f) == 1
+          && fread(dizin, sizeof dizin, 1, f) == 1
+          && fread(inodelar, sizeof inodelar, 1, f) == 1
+          && fread(bloklar, sizeof bloklar, 1, f) == 1
+          && fgetc(f) == EOF;
+    fclose(f);
+    return ok && disk_dogrula() ? 1 : -1;
+}
+
+/* Bellekteki diski bosaltir */
+static void disk_sifirla(void) {
+    memset(inodelar, 0, sizeof inodelar);
+    memset(dizin, 0, sizeof dizin);
+    memset(bloklar, 0, sizeof bloklar);
+    memset(blok_dolu, 0, sizeof blok_dolu);
+    sb.bos_blok = BLOK_SAYISI;
+    sb.bos_inode = MAX_DOSYA;
+    dosya_sayisi = 0;
 }
 
 static int grupta_mi(const Kullanici *k, const char *grup) {
@@ -280,6 +387,7 @@ static int erisim(const char *kul_ad, const char *dosya_ad, Islem islem,
             printf("  X Diskte yeterli bos blok yok.\n");
             return 0;
         }
+        disk_kaydet();
         printf("  OK [%s] %s dosyasina yazildi (%s)\n", kul_ad, dosya_ad, aciklama);
     } else
         printf("  OK [%s] %s calistirildi (simulasyon, %s)\n", kul_ad, dosya_ad, aciklama);
@@ -297,6 +405,56 @@ static int write_file(const char *kul_ad, const char *dosya_ad, const char *veri
 
 static int execute_file(const char *kul_ad, const char *dosya_ad) {
     return erisim(kul_ad, dosya_ad, CALISTIR, NULL);
+}
+
+static int islem_reddet(const char *kul_ad, const char *islem, const char *dosya_ad,
+                        const char *sebep) {
+    logla(kul_ad, islem, dosya_ad, 0, sebep);
+    printf("  X %s\n", sebep);
+    return 0;
+}
+
+/* Yeni dosya bos olusur: sahibi olusturan, grubu ilk grubu, izni 0644 */
+static int create_file(const char *kul_ad, const char *dosya_ad) {
+    Kullanici *k = kullanici_bul(kul_ad);
+    if (!k) return islem_reddet(kul_ad, "create", dosya_ad, "kullanici bulunamadi");
+    if (!ad_gecerli(dosya_ad))
+        return islem_reddet(kul_ad, "create", dosya_ad, "gecersiz dosya adi");
+    if (dosya_bul(dosya_ad))
+        return islem_reddet(kul_ad, "create", dosya_ad, "bu adda bir dosya zaten var");
+    if (!dosya_ekle(dosya_ad, k->ad, k->grup_sayisi ? k->gruplar[0] : k->ad, 0644, ""))
+        return islem_reddet(kul_ad, "create", dosya_ad, "bos inode yok");
+
+    logla(kul_ad, "create", dosya_ad, 1, "rw-r--r--");
+    disk_kaydet();
+    printf("  OK [%s] %s olusturuldu (rw-r--r--)\n", kul_ad, dosya_ad);
+    return 1;
+}
+
+/*
+ * Linux'ta silme yetkisi dizin izinlerine baglidir. Dizin izni modellenmedigi
+ * icin kural: yalnizca dosyanin sahibi veya root silebilir.
+ */
+static int delete_file(const char *kul_ad, const char *dosya_ad) {
+    Kullanici *k = kullanici_bul(kul_ad);
+    Inode *d = dosya_bul(dosya_ad);
+    if (!k || !d)
+        return islem_reddet(kul_ad, "delete", dosya_ad, "kullanici veya dosya bulunamadi");
+    if (!k->root && strcmp(k->ad, d->sahip) != 0)
+        return islem_reddet(kul_ad, "delete", dosya_ad, "yalnizca sahip veya root silebilir");
+
+    logla(kul_ad, "delete", dosya_ad, 1, "silindi");
+    int i = 0;
+    while (&inodelar[dizin[i].inode_no] != d) i++;
+    for (int j = 0; j < d->blok_sayisi; j++) blok_birak(d->bloklar[j]);
+    memset(d, 0, sizeof *d);
+    memmove(&dizin[i], &dizin[i + 1], (size_t)(dosya_sayisi - i - 1) * sizeof dizin[0]);
+    dosya_sayisi--;
+    memset(&dizin[dosya_sayisi], 0, sizeof dizin[0]);
+    sb.bos_inode++;
+    disk_kaydet();
+    printf("  OK [%s] %s silindi\n", kul_ad, dosya_ad);
+    return 1;
 }
 
 /*
@@ -359,6 +517,7 @@ static void chmod_sim(const char *kul_ad, const char *dosya_ad, const char *mod_
     izin_metni(d->izin, yeni);
     snprintf(acik, sizeof acik, "%s -> %s", eski, yeni);
     logla(kul_ad, "chmod", dosya_ad, 1, acik);
+    disk_kaydet();
     printf("  OK izinler guncellendi: %s\n", acik);
 }
 
@@ -414,6 +573,7 @@ static void chown_sim(const char *kul_ad, const char *dosya_ad,
     if (grup_degisiyor)  snprintf(d->grup,  AD_UZUNLUK, "%s", yeni_grup);
     snprintf(acik, sizeof acik, "%s -> %s:%s", eski, d->sahip, d->grup);
     logla(kul_ad, "chown", dosya_ad, 1, acik);
+    disk_kaydet();
     printf("  OK sahiplik guncellendi: %s\n", acik);
 }
 
@@ -453,12 +613,14 @@ static void kullanicilari_listele(void) {
 }
 
 /* ------------------------------------------------------------------ */
-static void ornek_veri(void) {
+static void ornek_kullanicilar(void) {
     kullanici_ekle("ahmet",  0, 1, "yazilim", NULL);
     kullanici_ekle("ayse",   0, 2, "yazilim", "yonetim");
     kullanici_ekle("mehmet", 0, 1, "muhasebe", NULL);
     kullanici_ekle("root",   1, 1, "root", NULL);
+}
 
+static void ornek_dosyalar(void) {
     dosya_ekle("rapor.txt",   "ahmet",  "yazilim",  0640, "Aylik yazilim raporu");
     dosya_ekle("backup.sh",   "ayse",   "yonetim",  0750, "#!/bin/bash yedekleme");
     dosya_ekle("maaslar.xls", "mehmet", "muhasebe", 0600, "Gizli maas tablosu");
@@ -509,6 +671,13 @@ static void demo(void) {
     printf("mehmet  write    rapor.txt   (artik sahibi)\n");
     write_file("mehmet", "rapor.txt", "mehmet guncelledi");
 
+    printf("\n--- create / delete denemeleri ---\n");
+    create_file("mehmet", "not.txt");
+    write_file("mehmet", "not.txt", "toplanti notu");
+    create_file("ahmet", "not.txt");                        /* ayni ad */
+    delete_file("ahmet", "not.txt");                        /* sahibi degil */
+    delete_file("mehmet", "not.txt");
+
     printf("\n--- Islemlerden sonra disk yapisi ---\n");
     disk_bilgisi();
 
@@ -542,6 +711,7 @@ static void menu(void) {
                " 1) Kullanici degistir\n 2) Dosyalari listele (ls -l)\n"
                " 3) Dosya oku\n 4) Dosyaya yaz\n 5) Dosya calistir\n"
                " 6) Izin degistir (chmod)\n c) Sahip/grup degistir (chown)\n"
+               " n) Yeni dosya olustur (create)\n d) Dosya sil (delete)\n"
                " 7) Kullanicilari goster\n"
                " 8) Tum erisim kayitlari\n 9) Basarisiz erisim kayitlari\n"
                " i) Disk yapisi (superblock, inode, bloklar)\n"
@@ -564,6 +734,10 @@ static void menu(void) {
         case '5': oku_satir("Dosya adi: ", dosya, sizeof dosya);
                   execute_file(aktif, dosya); break;
         case 'i': disk_bilgisi(); break;
+        case 'n': oku_satir("Yeni dosya adi: ", giris, sizeof giris);
+                  create_file(aktif, giris); break;
+        case 'd': oku_satir("Silinecek dosya adi: ", dosya, sizeof dosya);
+                  delete_file(aktif, dosya); break;
         case '6': oku_satir("Dosya adi: ", dosya, sizeof dosya);
                   oku_satir("Yeni mod (orn. 754 veya u+x,g-w): ", giris, sizeof giris);
                   chmod_sim(aktif, dosya, giris); break;
@@ -582,8 +756,27 @@ static void menu(void) {
 }
 
 int main(int argc, char **argv) {
-    ornek_veri();
-    if (argc > 1 && strcmp(argv[1], "--demo") == 0) demo();
-    else menu();
+    ornek_kullanicilar();
+    if (argc > 1 && strcmp(argv[1], "--demo") == 0) {
+        ornek_dosyalar();          /* demo hep ayni veriyle baslar */
+        demo();
+        return 0;
+    }
+
+    int durum = disk_yukle();
+    if (durum < 0) {
+        remove(DISK_DOSYASI ".bozuk");
+        if (rename(DISK_DOSYASI, DISK_DOSYASI ".bozuk") != 0) {
+            printf("Disk goruntusu bozuk ve tasinamadi: %s\n", DISK_DOSYASI);
+            return 1;
+        }
+        printf("Uyari: disk goruntusu bozuk, %s.bozuk olarak ayrildi.\n", DISK_DOSYASI);
+    }
+    if (durum != 1) {
+        disk_sifirla();
+        ornek_dosyalar();
+    }
+    kalici = 1;
+    menu();
     return 0;
 }

@@ -1,3 +1,4 @@
 dosya_izin
 *.o
 *.log
+sanal_disk.*

@@ -15,6 +15,6 @@ run: $(TARGET)
 	./$(TARGET)
 
 clean:
-	rm -f $(TARGET) erisim.log basarisiz_erisimler.log
+	rm -f $(TARGET) erisim.log basarisiz_erisimler.log sanal_disk.img sanal_disk.img.bozuk sanal_disk.tmp
 
 .PHONY: all demo run clean

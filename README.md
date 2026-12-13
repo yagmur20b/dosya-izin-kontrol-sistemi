@@ -9,7 +9,7 @@ sanal dosyalar üzerinde C ile simüle eden komut satırı uygulaması.
 make          # derle
 make demo     # 16 erişim senaryosu ile chmod/chown denemelerini çalıştır
 make run      # etkileşimli menü
-make clean    # derlenen dosyayı ve günlükleri sil
+make clean    # derlenen dosyayı, günlükleri ve sanal diski sil
 ```
 
 Elle derlemek için: `gcc -Wall -Wextra -o dosya_izin src/dosya_izin_sistemi.c`
@@ -22,6 +22,8 @@ Elle derlemek için: `gcc -Wall -Wextra -o dosya_izin src/dosya_izin_sistemi.c`
 - `chmod` benzeri izin değiştirme (yalnızca sahip veya root); sekizlik (`754`) veya sembolik (`u+x,g-w,o=r`, kim belirtilmezse `a`)
 - `chown` benzeri sahip/grup değiştirme (sahibi yalnızca root; dosya sahibi grubu yalnızca üyesi olduğu gruba çevirebilir)
 - Tüm erişim denemeleri `erisim.log`, reddedilenler ayrıca `basarisiz_erisimler.log` dosyasına yazılır
+- Dosya oluşturma (sahibi oluşturan, izin `0644`) ve silme (yalnızca sahip veya root)
+- Menüde yapılan değişiklikler `sanal_disk.img` dosyasında saklanır; `--demo` her zaman örnek veriyle başlar ve diske dokunmaz
 
 ## Dosya sistemi yapısı
 
@@ -34,7 +36,8 @@ Disk bellekte simüle edilir: 16 baytlık 128 veri bloğu ve 20 inode.
 | `DizinGirdisi` | Dosya adını inode numarasına bağlar |
 | Veri blokları | Dosya içeriği (dosya başına en çok 16 blok, 255 karakter) |
 
-Tek bir düz dizin vardır; alt dizin, dolaylı blok ve dosya silme yoktur.
+Tek bir düz dizin vardır; alt dizin, dizin izinleri ve dolaylı blok yoktur.
+Kullanıcılar koda sabit yazılıdır, yalnızca dosyalar kalıcıdır.
 
 ## Yetki denetimi
 
@@ -55,7 +58,8 @@ Bit değerleri: r = 4, w = 2, x = 1.
 | --- | --- |
 | Veri yapıları | `Kullanici`, `Superblock`, `Inode`, `DizinGirdisi` |
 | Dosya sistemi | `blok_ayir()`, `blok_birak()`, `inode_yaz()`, `inode_oku()`, `disk_bilgisi()` |
-| Dosya işlemleri | `read_file()`, `write_file()`, `execute_file()`, `list_files()` |
+| Dosya işlemleri | `create_file()`, `read_file()`, `write_file()`, `execute_file()`, `delete_file()`, `list_files()` |
+| Kalıcı kayıt | `disk_kaydet()`, `disk_yukle()`, `disk_dogrula()` |
 | Yetki denetimi | `yetki_kontrol()`, `erisim()`, `chmod_sim()`, `chown_sim()` |
 | Günlükleme | `logla()`, `log_goster()` |
 | Arayüz | `menu()`, `demo()`, `ornek_veri()` |
@@ -68,7 +72,6 @@ Bit değerleri: r = 4, w = 2, x = 1.
 
 ## Geliştirme fikirleri
 
-- Kullanıcı ve dosya tablolarını dosyaya kaydetmek
+- Kullanıcı ekleme ve kullanıcı tablosunu dosyaya kaydetmek
 - Parola ile giriş
-- `create`, `delete` komutları
 - Her kullanıcı için ayrı süreç (`fork`)

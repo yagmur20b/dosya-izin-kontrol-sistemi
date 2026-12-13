@@ -24,6 +24,10 @@
 #define AD_UZUNLUK    32
 #define ICERIK_UZUNLUK 256
 
+#define BLOK_BOYUTU    16                              /* bayt */
+#define BLOK_SAYISI    128
+#define DOGRUDAN_BLOK  (ICERIK_UZUNLUK / BLOK_BOYUTU)  /* inode basina blok */
+
 #define LOG_DOSYASI           "erisim.log"
 #define BASARISIZ_LOG_DOSYASI "basarisiz_erisimler.log"
 
@@ -36,16 +40,39 @@ typedef struct {
     int  root;                 /* super kullanici */
 } Kullanici;
 
+/* Dosya sisteminin genel durumu */
+typedef struct {
+    int blok_boyutu;
+    int toplam_blok, bos_blok;
+    int toplam_inode, bos_inode;
+} Superblock;
+
+/* Dosyanin meta verisi. Dosya adi burada degil, dizin girdisindedir. */
+typedef struct {
+    int    no;
+    char   sahip[AD_UZUNLUK];
+    char   grup[AD_UZUNLUK];
+    int    izin;               /* 0..0777 sekizlik: owner|group|others */
+    int    boyut;              /* bayt */
+    time_t degistirme;         /* icerigin son degistigi an */
+    int    blok_sayisi;
+    int    bloklar[DOGRUDAN_BLOK];
+} Inode;
+
+/* Dizin girdisi: dosya adini inode numarasina baglar */
 typedef struct {
     char ad[AD_UZUNLUK];
-    char sahip[AD_UZUNLUK];
-    char grup[AD_UZUNLUK];
-    int  izin;                 /* 0..0777 sekizlik: owner|group|others */
-    char icerik[ICERIK_UZUNLUK];
-} Dosya;
+    int  inode_no;
+} DizinGirdisi;
+
+/* Bellekteki sanal disk */
+static Superblock    sb = { BLOK_BOYUTU, BLOK_SAYISI, BLOK_SAYISI, MAX_DOSYA, MAX_DOSYA };
+static Inode         inodelar[MAX_DOSYA];
+static DizinGirdisi  dizin[MAX_DOSYA];
+static char          bloklar[BLOK_SAYISI][BLOK_BOYUTU];
+static unsigned char blok_dolu[BLOK_SAYISI];
 
 static Kullanici kullanicilar[MAX_KULLANICI];
-static Dosya     dosyalar[MAX_DOSYA];
 static int kullanici_sayisi = 0, dosya_sayisi = 0;
 
 /* ------------------------------------------------------------------ */
@@ -89,10 +116,59 @@ static Kullanici *kullanici_bul(const char *ad) {
     return NULL;
 }
 
-static Dosya *dosya_bul(const char *ad) {
+/* Dizinde adi arar, ilgili inode'u dondurur */
+static Inode *dosya_bul(const char *ad) {
     for (int i = 0; i < dosya_sayisi; i++)
-        if (strcmp(dosyalar[i].ad, ad) == 0) return &dosyalar[i];
+        if (strcmp(dizin[i].ad, ad) == 0) return &inodelar[dizin[i].inode_no];
     return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Ilk bos veri blogunu ayirir; disk doluysa -1 */
+static int blok_ayir(void) {
+    for (int i = 0; i < BLOK_SAYISI; i++)
+        if (!blok_dolu[i]) {
+            blok_dolu[i] = 1;
+            sb.bos_blok--;
+            return i;
+        }
+    return -1;
+}
+
+static void blok_birak(int i) {
+    memset(bloklar[i], 0, BLOK_BOYUTU);
+    blok_dolu[i] = 0;
+    sb.bos_blok++;
+}
+
+/* Icerigi bloklara bolerek yazar. Yer yetmezse eski icerik korunur, 0 doner. */
+static int inode_yaz(Inode *ino, const char *veri) {
+    size_t boyut = strlen(veri);
+    if (boyut > ICERIK_UZUNLUK - 1) boyut = ICERIK_UZUNLUK - 1;
+    int gereken = (int)((boyut + BLOK_BOYUTU - 1) / BLOK_BOYUTU);
+    if (gereken > sb.bos_blok + ino->blok_sayisi) return 0;
+
+    for (int i = 0; i < ino->blok_sayisi; i++) blok_birak(ino->bloklar[i]);
+    for (int i = 0; i < gereken; i++) {
+        size_t bas = (size_t)i * BLOK_BOYUTU;
+        size_t parca = boyut - bas < BLOK_BOYUTU ? boyut - bas : BLOK_BOYUTU;
+        ino->bloklar[i] = blok_ayir();
+        memcpy(bloklar[ino->bloklar[i]], veri + bas, parca);
+    }
+    ino->blok_sayisi = gereken;
+    ino->boyut = (int)boyut;
+    ino->degistirme = time(NULL);
+    return 1;
+}
+
+/* Inode'un bloklarini sirayla birlestirir */
+static void inode_oku(const Inode *ino, char out[ICERIK_UZUNLUK]) {
+    for (int i = 0; i < ino->blok_sayisi; i++) {
+        int bas = i * BLOK_BOYUTU;
+        int parca = ino->boyut - bas < BLOK_BOYUTU ? ino->boyut - bas : BLOK_BOYUTU;
+        memcpy(out + bas, bloklar[ino->bloklar[i]], (size_t)parca);
+    }
+    out[ino->boyut] = '\0';
 }
 
 static void kullanici_ekle(const char *ad, int root, int n, const char *g1, const char *g2) {
@@ -106,12 +182,17 @@ static void kullanici_ekle(const char *ad, int root, int n, const char *g1, cons
 
 static void dosya_ekle(const char *ad, const char *sahip, const char *grup,
                        int izin, const char *icerik) {
-    Dosya *d = &dosyalar[dosya_sayisi++];
-    strncpy(d->ad, ad, AD_UZUNLUK - 1);
-    strncpy(d->sahip, sahip, AD_UZUNLUK - 1);
-    strncpy(d->grup, grup, AD_UZUNLUK - 1);
-    d->izin = izin;
-    strncpy(d->icerik, icerik, ICERIK_UZUNLUK - 1);
+    int no = dosya_sayisi;                 /* silme yok: siradaki inode bos */
+    Inode *ino = &inodelar[no];
+    ino->no = no;
+    strncpy(ino->sahip, sahip, AD_UZUNLUK - 1);
+    strncpy(ino->grup, grup, AD_UZUNLUK - 1);
+    ino->izin = izin;
+    inode_yaz(ino, icerik);
+    strncpy(dizin[dosya_sayisi].ad, ad, AD_UZUNLUK - 1);
+    dizin[dosya_sayisi].inode_no = no;
+    dosya_sayisi++;
+    sb.bos_inode--;
 }
 
 static int grupta_mi(const Kullanici *k, const char *grup) {
@@ -133,7 +214,7 @@ static void izin_metni(int izin, char out[10]) {
 
 /* ------------------------------------------------------------------ */
 /* Yetki denetimi: Owner -> Group -> Others (ilk eslesen kategori gecerli) */
-static int yetki_kontrol(const Kullanici *k, const Dosya *d, Islem islem,
+static int yetki_kontrol(const Kullanici *k, const Inode *d, Islem islem,
                          char *aciklama, size_t n) {
     int bit = (islem == OKU) ? R : (islem == YAZ) ? W : X;
 
@@ -167,7 +248,7 @@ static int erisim(const char *kul_ad, const char *dosya_ad, Islem islem,
                   const char *yeni_icerik) {
     char aciklama[160];
     Kullanici *k = kullanici_bul(kul_ad);
-    Dosya *d = dosya_bul(dosya_ad);
+    Inode *d = dosya_bul(dosya_ad);
 
     if (!k) { logla(kul_ad, islem_adi(islem), dosya_ad, 0, "kullanici bulunamadi");
               printf("  X Kullanici bulunamadi.\n"); return 0; }
@@ -179,20 +260,37 @@ static int erisim(const char *kul_ad, const char *dosya_ad, Islem islem,
 
     if (!ok) { printf("  X ERISIM REDDEDILDI: %s\n", aciklama); return 0; }
 
-    if (islem == OKU)
-        printf("  OK [%s] %s -> icerik: \"%s\"\n", kul_ad, d->ad, d->icerik);
-    else if (islem == YAZ) {
-        if (yeni_icerik) { strncpy(d->icerik, yeni_icerik, ICERIK_UZUNLUK - 1);
-                           d->icerik[ICERIK_UZUNLUK - 1] = '\0'; }
-        printf("  OK [%s] %s dosyasina yazildi (%s)\n", kul_ad, d->ad, aciklama);
+    if (islem == OKU) {
+        char icerik[ICERIK_UZUNLUK];
+        inode_oku(d, icerik);
+        printf("  OK [%s] %s -> icerik: \"%s\"\n", kul_ad, dosya_ad, icerik);
+    } else if (islem == YAZ) {
+        if (yeni_icerik && !inode_yaz(d, yeni_icerik)) {
+            printf("  X Diskte yeterli bos blok yok.\n");
+            return 0;
+        }
+        printf("  OK [%s] %s dosyasina yazildi (%s)\n", kul_ad, dosya_ad, aciklama);
     } else
-        printf("  OK [%s] %s calistirildi (simulasyon, %s)\n", kul_ad, d->ad, aciklama);
+        printf("  OK [%s] %s calistirildi (simulasyon, %s)\n", kul_ad, dosya_ad, aciklama);
     return 1;
+}
+
+/* Temel dosya islemleri: hepsi erisim() icindeki yetki denetiminden gecer */
+static int read_file(const char *kul_ad, const char *dosya_ad) {
+    return erisim(kul_ad, dosya_ad, OKU, NULL);
+}
+
+static int write_file(const char *kul_ad, const char *dosya_ad, const char *veri) {
+    return erisim(kul_ad, dosya_ad, YAZ, veri);
+}
+
+static int execute_file(const char *kul_ad, const char *dosya_ad) {
+    return erisim(kul_ad, dosya_ad, CALISTIR, NULL);
 }
 
 static void chmod_sim(const char *kul_ad, const char *dosya_ad, const char *mod_str) {
     Kullanici *k = kullanici_bul(kul_ad);
-    Dosya *d = dosya_bul(dosya_ad);
+    Inode *d = dosya_bul(dosya_ad);
     if (!k || !d) { printf("  X Kullanici veya dosya bulunamadi.\n"); return; }
 
     if (!k->root && strcmp(k->ad, d->sahip) != 0) {
@@ -228,7 +326,7 @@ static int grup_var_mi(const char *grup) {
 static void chown_sim(const char *kul_ad, const char *dosya_ad,
                       const char *yeni_sahip, const char *yeni_grup) {
     Kullanici *k = kullanici_bul(kul_ad);
-    Dosya *d = dosya_bul(dosya_ad);
+    Inode *d = dosya_bul(dosya_ad);
     if (!k || !d) {
         logla(kul_ad, "chown", dosya_ad, 0, "kullanici veya dosya bulunamadi");
         printf("  X Kullanici veya dosya bulunamadi.\n");
@@ -269,12 +367,29 @@ static void chown_sim(const char *kul_ad, const char *dosya_ad,
     printf("  OK sahiplik guncellendi: %s\n", acik);
 }
 
-static void dosyalari_listele(void) {
-    printf("  %-11s%-9s%-10s%s\n", "Izinler", "Sahip", "Grup", "Dosya");
-    printf("  --------------------------------------------\n");
+/* ls -li benzeri liste */
+static void list_files(void) {
+    printf("  %-7s%-11s%-9s%-10s%6s  %s\n", "Inode", "Izinler", "Sahip", "Grup", "Boyut", "Dosya");
+    printf("  -------------------------------------------------------\n");
     for (int i = 0; i < dosya_sayisi; i++) {
-        char m[10]; izin_metni(dosyalar[i].izin, m);
-        printf("  -%-10s%-9s%-10s%s\n", m, dosyalar[i].sahip, dosyalar[i].grup, dosyalar[i].ad);
+        const Inode *ino = &inodelar[dizin[i].inode_no];
+        char m[10]; izin_metni(ino->izin, m);
+        printf("  %-7d-%-10s%-9s%-10s%6d  %s\n",
+               ino->no, m, ino->sahip, ino->grup, ino->boyut, dizin[i].ad);
+    }
+}
+
+static void disk_bilgisi(void) {
+    printf("  Superblock: blok boyutu=%d B, blok=%d (bos %d), inode=%d (bos %d)\n",
+           sb.blok_boyutu, sb.toplam_blok, sb.bos_blok, sb.toplam_inode, sb.bos_inode);
+    for (int i = 0; i < dosya_sayisi; i++) {
+        const Inode *ino = &inodelar[dizin[i].inode_no];
+        char zaman[32];
+        strftime(zaman, sizeof zaman, "%H:%M:%S", localtime(&ino->degistirme));
+        printf("  inode %-2d %-12s %3d B  degisme %s  bloklar:",
+               ino->no, dizin[i].ad, ino->boyut, zaman);
+        for (int j = 0; j < ino->blok_sayisi; j++) printf(" %d", ino->bloklar[j]);
+        printf("\n");
     }
 }
 
@@ -306,7 +421,9 @@ static void demo(void) {
     printf("=== DEMO ===\n\nKullanicilar:\n");
     kullanicilari_listele();
     printf("\nDosyalar:\n");
-    dosyalari_listele();
+    list_files();
+    printf("\nDisk yapisi:\n");
+    disk_bilgisi();
     printf("\n");
 
     struct { const char *k, *d; Islem i; } s[] = {
@@ -332,7 +449,10 @@ static void demo(void) {
     chown_sim("ahmet", "rapor.txt", "", "muhasebe");        /* uyesi olmadigi grup */
     chown_sim("root",  "rapor.txt", "mehmet", "muhasebe");  /* basarili */
     printf("mehmet  write    rapor.txt   (artik sahibi)\n");
-    erisim("mehmet", "rapor.txt", YAZ, "mehmet guncelledi");
+    write_file("mehmet", "rapor.txt", "mehmet guncelledi");
+
+    printf("\n--- Islemlerden sonra disk yapisi ---\n");
+    disk_bilgisi();
 
     printf("\n--- Basarisiz erisim kayitlari (%s) ---\n", BASARISIZ_LOG_DOSYASI);
     log_goster(BASARISIZ_LOG_DOSYASI);
@@ -366,6 +486,7 @@ static void menu(void) {
                " 6) Izin degistir (chmod)\n c) Sahip/grup degistir (chown)\n"
                " 7) Kullanicilari goster\n"
                " 8) Tum erisim kayitlari\n 9) Basarisiz erisim kayitlari\n"
+               " i) Disk yapisi (superblock, inode, bloklar)\n"
                " 0) Cikis\n", aktif);
         oku_satir("Secim: ", giris, sizeof giris);
 
@@ -376,14 +497,15 @@ static void menu(void) {
                     if (kullanici_bul(y)) strcpy(aktif, y);
                     else printf("  Kullanici bulunamadi.\n");
                     break; }
-        case '2': dosyalari_listele(); break;
+        case '2': list_files(); break;
         case '3': oku_satir("Dosya adi: ", dosya, sizeof dosya);
-                  erisim(aktif, dosya, OKU, NULL); break;
+                  read_file(aktif, dosya); break;
         case '4': oku_satir("Dosya adi: ", dosya, sizeof dosya);
                   oku_satir("Yeni icerik: ", giris, sizeof giris);
-                  erisim(aktif, dosya, YAZ, giris); break;
+                  write_file(aktif, dosya, giris); break;
         case '5': oku_satir("Dosya adi: ", dosya, sizeof dosya);
-                  erisim(aktif, dosya, CALISTIR, NULL); break;
+                  execute_file(aktif, dosya); break;
+        case 'i': disk_bilgisi(); break;
         case '6': oku_satir("Dosya adi: ", dosya, sizeof dosya);
                   oku_satir("Yeni mod (orn. 754): ", mod, sizeof mod);
                   chmod_sim(aktif, dosya, mod); break;

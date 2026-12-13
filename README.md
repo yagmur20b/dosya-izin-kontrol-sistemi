@@ -23,6 +23,19 @@ Elle derlemek için: `gcc -Wall -Wextra -o dosya_izin src/dosya_izin_sistemi.c`
 - `chown` benzeri sahip/grup değiştirme (sahibi yalnızca root; dosya sahibi grubu yalnızca üyesi olduğu gruba çevirebilir)
 - Tüm erişim denemeleri `erisim.log`, reddedilenler ayrıca `basarisiz_erisimler.log` dosyasına yazılır
 
+## Dosya sistemi yapısı
+
+Disk bellekte simüle edilir: 16 baytlık 128 veri bloğu ve 20 inode.
+
+| Yapı | Görevi |
+| --- | --- |
+| `Superblock` | Blok boyutu, toplam ve boş blok/inode sayısı |
+| `Inode` | Sahip, grup, izin, boyut, değiştirilme zamanı, blok numaraları |
+| `DizinGirdisi` | Dosya adını inode numarasına bağlar |
+| Veri blokları | Dosya içeriği (dosya başına en çok 16 blok, 255 karakter) |
+
+Tek bir düz dizin vardır; alt dizin, dolaylı blok ve dosya silme yoktur.
+
 ## Yetki denetimi
 
 Linux'taki gibi yalnızca ilk eşleşen kategori geçerlidir:
@@ -40,7 +53,9 @@ Bit değerleri: r = 4, w = 2, x = 1.
 
 | Bölüm | Fonksiyonlar |
 | --- | --- |
-| Veri yapıları | `Kullanici`, `Dosya` |
+| Veri yapıları | `Kullanici`, `Superblock`, `Inode`, `DizinGirdisi` |
+| Dosya sistemi | `blok_ayir()`, `blok_birak()`, `inode_yaz()`, `inode_oku()`, `disk_bilgisi()` |
+| Dosya işlemleri | `read_file()`, `write_file()`, `execute_file()`, `list_files()` |
 | Yetki denetimi | `yetki_kontrol()`, `erisim()`, `chmod_sim()`, `chown_sim()` |
 | Günlükleme | `logla()`, `log_goster()` |
 | Arayüz | `menu()`, `demo()`, `ornek_veri()` |

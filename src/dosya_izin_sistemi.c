@@ -101,10 +101,21 @@ static void logla(const char *kul, const char *islem, const char *dosya,
     }
 }
 
-static void log_goster(const char *dosya_adi) {
+/* Gunlugun su anki sonu; dosya yoksa 0 */
+static long log_sonu(const char *dosya_adi) {
+    FILE *f = fopen(dosya_adi, "r");
+    if (!f) return 0;
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : 0;
+    fclose(f);
+    return n > 0 ? n : 0;
+}
+
+/* Gunlugu verilen konumdan itibaren yazdirir (0 = tamami) */
+static void log_goster(const char *dosya_adi, long baslangic) {
     FILE *f = fopen(dosya_adi, "r");
     char satir[512];
     if (!f) { printf("  (kayit yok)\n"); return; }
+    fseek(f, baslangic, SEEK_SET);
     while (fgets(satir, sizeof satir, f)) printf("  %s", satir);
     fclose(f);
 }
@@ -288,24 +299,63 @@ static int execute_file(const char *kul_ad, const char *dosya_ad) {
     return erisim(kul_ad, dosya_ad, CALISTIR, NULL);
 }
 
+/*
+ * Yeni izinleri hesaplar. Sekizlik (754) veya sembolik (u+x,g-w,o=r) kabul eder.
+ * Sembolikte kim belirtilmezse "a" sayilir. Gecersiz girdide 0 doner.
+ */
+static int mod_coz(const char *s, int eski, int *yeni) {
+    if (*s >= '0' && *s <= '9') {
+        char *son; long m = strtol(s, &son, 8);
+        if (*son != '\0' || m > 0777) return 0;
+        *yeni = (int)m;
+        return 1;
+    }
+    int izin = eski;
+    for (;;) {
+        int kim = 0;
+        for (; *s == 'u' || *s == 'g' || *s == 'o' || *s == 'a'; s++)
+            kim |= *s == 'u' ? 0700 : *s == 'g' ? 0070 : *s == 'o' ? 0007 : 0777;
+        if (!kim) kim = 0777;
+        if (*s != '+' && *s != '-' && *s != '=') return 0;
+        while (*s == '+' || *s == '-' || *s == '=') {
+            char op = *s++;
+            int bit = 0;
+            for (; *s == 'r' || *s == 'w' || *s == 'x'; s++)
+                bit |= *s == 'r' ? 0444 : *s == 'w' ? 0222 : 0111;
+            if (op == '+')      izin |= kim & bit;
+            else if (op == '-') izin &= ~(kim & bit);
+            else                izin = (izin & ~kim) | (kim & bit);
+        }
+        if (*s == '\0') break;
+        if (*s++ != ',') return 0;
+    }
+    *yeni = izin;
+    return 1;
+}
+
 static void chmod_sim(const char *kul_ad, const char *dosya_ad, const char *mod_str) {
     Kullanici *k = kullanici_bul(kul_ad);
     Inode *d = dosya_bul(dosya_ad);
-    if (!k || !d) { printf("  X Kullanici veya dosya bulunamadi.\n"); return; }
+    if (!k || !d) {
+        logla(kul_ad, "chmod", dosya_ad, 0, "kullanici veya dosya bulunamadi");
+        printf("  X Kullanici veya dosya bulunamadi.\n");
+        return;
+    }
 
     if (!k->root && strcmp(k->ad, d->sahip) != 0) {
         logla(kul_ad, "chmod", dosya_ad, 0, "yalnizca sahip veya root izin degistirebilir");
         printf("  X ERISIM REDDEDILDI: yalnizca sahip veya root izin degistirebilir.\n");
         return;
     }
-    char *son; long mod = strtol(mod_str, &son, 8);
-    if (*mod_str == '\0' || *son != '\0' || mod < 0 || mod > 0777) {
-        printf("  X Gecersiz mod (000-777 arasi sekizlik girin, orn. 754).\n");
+    int mod;
+    if (!mod_coz(mod_str, d->izin, &mod)) {
+        logla(kul_ad, "chmod", dosya_ad, 0, "gecersiz mod");
+        printf("  X Gecersiz mod (orn. 754 veya u+x,g-w,o=r).\n");
         return;
     }
     char eski[10], yeni[10], acik[64];
     izin_metni(d->izin, eski);
-    d->izin = (int)mod;
+    d->izin = mod;
     izin_metni(d->izin, yeni);
     snprintf(acik, sizeof acik, "%s -> %s", eski, yeni);
     logla(kul_ad, "chmod", dosya_ad, 1, acik);
@@ -413,11 +463,12 @@ static void ornek_veri(void) {
     dosya_ekle("backup.sh",   "ayse",   "yonetim",  0750, "#!/bin/bash yedekleme");
     dosya_ekle("maaslar.xls", "mehmet", "muhasebe", 0600, "Gizli maas tablosu");
     dosya_ekle("duyuru.txt",  "ayse",   "yonetim",  0644, "Herkese acik duyuru");
-    dosya_ekle("kod.c",       "ahmet",  "yazilim",  0775, "int main(){return 0;}");
+    dosya_ekle("derle.sh",    "ahmet",  "yazilim",  0775, "#!/bin/sh gcc kod.c");
     dosya_ekle("sifreler.db", "root",   "root",     0400, "Sistem parolalari");
 }
 
 static void demo(void) {
+    long log_baslangic = log_sonu(BASARISIZ_LOG_DOSYASI);  /* yalnizca bu calisma */
     printf("=== DEMO ===\n\nKullanicilar:\n");
     kullanicilari_listele();
     printf("\nDosyalar:\n");
@@ -432,8 +483,8 @@ static void demo(void) {
         {"mehmet","rapor.txt",OKU},      {"mehmet","maaslar.xls",YAZ},
         {"ahmet","maaslar.xls",OKU},     {"ahmet","backup.sh",CALISTIR},
         {"ayse","backup.sh",CALISTIR},   {"mehmet","duyuru.txt",OKU},
-        {"mehmet","duyuru.txt",YAZ},     {"ahmet","kod.c",CALISTIR},
-        {"mehmet","kod.c",CALISTIR},     {"ahmet","sifreler.db",OKU},
+        {"mehmet","duyuru.txt",YAZ},     {"ahmet","derle.sh",CALISTIR},
+        {"mehmet","derle.sh",CALISTIR},  {"ahmet","sifreler.db",OKU},
         {"root","sifreler.db",OKU},      {"root","sifreler.db",CALISTIR},
     };
     for (size_t i = 0; i < sizeof s / sizeof s[0]; i++) {
@@ -443,6 +494,13 @@ static void demo(void) {
     printf("\n--- chmod denemeleri ---\n");
     chmod_sim("mehmet", "rapor.txt", "777");
     chmod_sim("ahmet",  "rapor.txt", "664");
+    printf("mehmet  read     rapor.txt   (664 sonrasi)\n");
+    read_file("mehmet", "rapor.txt");
+    chmod_sim("ahmet",  "rapor.txt", "o-r");               /* sembolik */
+    printf("mehmet  read     rapor.txt   (o-r sonrasi)\n");
+    read_file("mehmet", "rapor.txt");
+    chmod_sim("ahmet",  "rapor.txt", "u+z");               /* gecersiz mod */
+    chmod_sim("ahmet",  "yok.txt",   "644");               /* olmayan dosya */
 
     printf("\n--- chown denemeleri ---\n");
     chown_sim("ahmet", "rapor.txt", "mehmet", "");          /* sahip: yalnizca root */
@@ -455,7 +513,7 @@ static void demo(void) {
     disk_bilgisi();
 
     printf("\n--- Basarisiz erisim kayitlari (%s) ---\n", BASARISIZ_LOG_DOSYASI);
-    log_goster(BASARISIZ_LOG_DOSYASI);
+    log_goster(BASARISIZ_LOG_DOSYASI, log_baslangic);
 }
 
 /* ------------------------------------------------------------------ */
@@ -470,7 +528,7 @@ static void oku_satir(const char *istem, char *out, size_t n) {
 }
 
 static void menu(void) {
-    char aktif[AD_UZUNLUK], giris[ICERIK_UZUNLUK], dosya[AD_UZUNLUK], mod[16];
+    char aktif[AD_UZUNLUK], giris[ICERIK_UZUNLUK], dosya[AD_UZUNLUK];
 
     kullanicilari_listele();
     do {
@@ -507,8 +565,8 @@ static void menu(void) {
                   execute_file(aktif, dosya); break;
         case 'i': disk_bilgisi(); break;
         case '6': oku_satir("Dosya adi: ", dosya, sizeof dosya);
-                  oku_satir("Yeni mod (orn. 754): ", mod, sizeof mod);
-                  chmod_sim(aktif, dosya, mod); break;
+                  oku_satir("Yeni mod (orn. 754 veya u+x,g-w): ", giris, sizeof giris);
+                  chmod_sim(aktif, dosya, giris); break;
         case 'c': { char sahip[AD_UZUNLUK], grup[AD_UZUNLUK];
                     oku_satir("Dosya adi: ", dosya, sizeof dosya);
                     oku_satir("Yeni sahip (bos = degismez): ", sahip, sizeof sahip);
@@ -516,8 +574,8 @@ static void menu(void) {
                     chown_sim(aktif, dosya, sahip, grup);
                     break; }
         case '7': kullanicilari_listele(); break;
-        case '8': log_goster(LOG_DOSYASI); break;
-        case '9': log_goster(BASARISIZ_LOG_DOSYASI); break;
+        case '8': log_goster(LOG_DOSYASI, 0); break;
+        case '9': log_goster(BASARISIZ_LOG_DOSYASI, 0); break;
         default:  printf("  Gecersiz secim.\n");
         }
     }

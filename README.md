@@ -19,7 +19,7 @@ Elle derlemek için: `gcc -Wall -Wextra -o dosya_izin src/dosya_izin_sistemi.c`
 - 4 sanal kullanıcı (ahmet, ayse, mehmet, root) ve 6 sanal dosya
 - Her dosyada Owner, Group, Others için rwx izinleri (sekizlik, ör. 0640)
 - Okuma, yazma, çalıştırma taleplerinde yetki denetimi
-- `chmod` benzeri izin değiştirme (yalnızca sahip veya root)
+- `chmod` benzeri izin değiştirme (yalnızca sahip veya root); sekizlik (`754`) veya sembolik (`u+x,g-w,o=r`, kim belirtilmezse `a`)
 - `chown` benzeri sahip/grup değiştirme (sahibi yalnızca root; dosya sahibi grubu yalnızca üyesi olduğu gruba çevirebilir)
 - Tüm erişim denemeleri `erisim.log`, reddedilenler ayrıca `basarisiz_erisimler.log` dosyasına yazılır
 

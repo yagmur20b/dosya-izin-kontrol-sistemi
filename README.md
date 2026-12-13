@@ -7,7 +7,7 @@ sanal dosyalar üzerinde C ile simüle eden komut satırı uygulaması.
 
 ```bash
 make          # derle
-make demo     # 16 hazır senaryoyu çalıştır
+make demo     # 16 erişim senaryosu ile chmod/chown denemelerini çalıştır
 make run      # etkileşimli menü
 make clean    # derlenen dosyayı ve günlükleri sil
 ```
@@ -20,6 +20,7 @@ Elle derlemek için: `gcc -Wall -Wextra -o dosya_izin src/dosya_izin_sistemi.c`
 - Her dosyada Owner, Group, Others için rwx izinleri (sekizlik, ör. 0640)
 - Okuma, yazma, çalıştırma taleplerinde yetki denetimi
 - `chmod` benzeri izin değiştirme (yalnızca sahip veya root)
+- `chown` benzeri sahip/grup değiştirme (sahibi yalnızca root; dosya sahibi grubu yalnızca üyesi olduğu gruba çevirebilir)
 - Tüm erişim denemeleri `erisim.log`, reddedilenler ayrıca `basarisiz_erisimler.log` dosyasına yazılır
 
 ## Yetki denetimi
@@ -40,7 +41,7 @@ Bit değerleri: r = 4, w = 2, x = 1.
 | Bölüm | Fonksiyonlar |
 | --- | --- |
 | Veri yapıları | `Kullanici`, `Dosya` |
-| Yetki denetimi | `yetki_kontrol()`, `erisim()`, `chmod_sim()` |
+| Yetki denetimi | `yetki_kontrol()`, `erisim()`, `chmod_sim()`, `chown_sim()` |
 | Günlükleme | `logla()`, `log_goster()` |
 | Arayüz | `menu()`, `demo()`, `ornek_veri()` |
 
@@ -54,5 +55,5 @@ Bit değerleri: r = 4, w = 2, x = 1.
 
 - Kullanıcı ve dosya tablolarını dosyaya kaydetmek
 - Parola ile giriş
-- `create`, `delete`, `chown` komutları
+- `create`, `delete` komutları
 - Her kullanıcı için ayrı süreç (`fork`)

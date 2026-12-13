@@ -214,6 +214,61 @@ static void chmod_sim(const char *kul_ad, const char *dosya_ad, const char *mod_
     printf("  OK izinler guncellendi: %s\n", acik);
 }
 
+/* En az bir kullanicinin uyesi oldugu gruplar gecerli sayilir */
+static int grup_var_mi(const char *grup) {
+    for (int i = 0; i < kullanici_sayisi; i++)
+        if (grupta_mi(&kullanicilar[i], grup)) return 1;
+    return 0;
+}
+
+/*
+ * Linux kurali: sahibi yalnizca root degistirir; dosya sahibi ise grubu
+ * yalnizca uyesi oldugu bir gruba cevirebilir. Bos alan degismez.
+ */
+static void chown_sim(const char *kul_ad, const char *dosya_ad,
+                      const char *yeni_sahip, const char *yeni_grup) {
+    Kullanici *k = kullanici_bul(kul_ad);
+    Dosya *d = dosya_bul(dosya_ad);
+    if (!k || !d) {
+        logla(kul_ad, "chown", dosya_ad, 0, "kullanici veya dosya bulunamadi");
+        printf("  X Kullanici veya dosya bulunamadi.\n");
+        return;
+    }
+
+    int sahip_degisiyor = *yeni_sahip && strcmp(yeni_sahip, d->sahip) != 0;
+    int grup_degisiyor  = *yeni_grup  && strcmp(yeni_grup,  d->grup)  != 0;
+
+    if (!k->root &&
+        (strcmp(k->ad, d->sahip) != 0 || sahip_degisiyor ||
+         (grup_degisiyor && !grupta_mi(k, yeni_grup)))) {
+        logla(kul_ad, "chown", dosya_ad, 0, "sahip/grup degistirme yetkisi yok");
+        printf("  X ERISIM REDDEDILDI: sahip/grup degistirme yetkisi yok.\n");
+        return;
+    }
+    if (sahip_degisiyor && !kullanici_bul(yeni_sahip)) {
+        logla(kul_ad, "chown", dosya_ad, 0, "yeni sahip bulunamadi");
+        printf("  X Boyle bir kullanici yok.\n");
+        return;
+    }
+    if (grup_degisiyor && !grup_var_mi(yeni_grup)) {
+        logla(kul_ad, "chown", dosya_ad, 0, "yeni grup bulunamadi");
+        printf("  X Boyle bir grup yok.\n");
+        return;
+    }
+    if (!sahip_degisiyor && !grup_degisiyor) {
+        printf("  Degisiklik yok.\n");
+        return;
+    }
+
+    char eski[2 * AD_UZUNLUK], acik[160];
+    snprintf(eski, sizeof eski, "%s:%s", d->sahip, d->grup);
+    if (sahip_degisiyor) snprintf(d->sahip, AD_UZUNLUK, "%s", yeni_sahip);
+    if (grup_degisiyor)  snprintf(d->grup,  AD_UZUNLUK, "%s", yeni_grup);
+    snprintf(acik, sizeof acik, "%s -> %s:%s", eski, d->sahip, d->grup);
+    logla(kul_ad, "chown", dosya_ad, 1, acik);
+    printf("  OK sahiplik guncellendi: %s\n", acik);
+}
+
 static void dosyalari_listele(void) {
     printf("  %-11s%-9s%-10s%s\n", "Izinler", "Sahip", "Grup", "Dosya");
     printf("  --------------------------------------------\n");
@@ -272,6 +327,13 @@ static void demo(void) {
     chmod_sim("mehmet", "rapor.txt", "777");
     chmod_sim("ahmet",  "rapor.txt", "664");
 
+    printf("\n--- chown denemeleri ---\n");
+    chown_sim("ahmet", "rapor.txt", "mehmet", "");          /* sahip: yalnizca root */
+    chown_sim("ahmet", "rapor.txt", "", "muhasebe");        /* uyesi olmadigi grup */
+    chown_sim("root",  "rapor.txt", "mehmet", "muhasebe");  /* basarili */
+    printf("mehmet  write    rapor.txt   (artik sahibi)\n");
+    erisim("mehmet", "rapor.txt", YAZ, "mehmet guncelledi");
+
     printf("\n--- Basarisiz erisim kayitlari (%s) ---\n", BASARISIZ_LOG_DOSYASI);
     log_goster(BASARISIZ_LOG_DOSYASI);
 }
@@ -279,7 +341,11 @@ static void demo(void) {
 /* ------------------------------------------------------------------ */
 static void oku_satir(const char *istem, char *out, size_t n) {
     printf("%s", istem);
-    if (!fgets(out, (int)n, stdin)) { out[0] = '\0'; return; }
+    if (!fgets(out, (int)n, stdin)) { printf("\n"); exit(0); }  /* girdi bitti (EOF) */
+    if (!strchr(out, '\n')) {   /* uzun satirin kalani sonraki soruya gitmesin */
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF) { }
+    }
     out[strcspn(out, "\n")] = '\0';
 }
 
@@ -297,7 +363,8 @@ static void menu(void) {
                " Aktif kullanici: %s\n"
                " 1) Kullanici degistir\n 2) Dosyalari listele (ls -l)\n"
                " 3) Dosya oku\n 4) Dosyaya yaz\n 5) Dosya calistir\n"
-               " 6) Izin degistir (chmod)\n 7) Kullanicilari goster\n"
+               " 6) Izin degistir (chmod)\n c) Sahip/grup degistir (chown)\n"
+               " 7) Kullanicilari goster\n"
                " 8) Tum erisim kayitlari\n 9) Basarisiz erisim kayitlari\n"
                " 0) Cikis\n", aktif);
         oku_satir("Secim: ", giris, sizeof giris);
@@ -320,6 +387,12 @@ static void menu(void) {
         case '6': oku_satir("Dosya adi: ", dosya, sizeof dosya);
                   oku_satir("Yeni mod (orn. 754): ", mod, sizeof mod);
                   chmod_sim(aktif, dosya, mod); break;
+        case 'c': { char sahip[AD_UZUNLUK], grup[AD_UZUNLUK];
+                    oku_satir("Dosya adi: ", dosya, sizeof dosya);
+                    oku_satir("Yeni sahip (bos = degismez): ", sahip, sizeof sahip);
+                    oku_satir("Yeni grup  (bos = degismez): ", grup, sizeof grup);
+                    chown_sim(aktif, dosya, sahip, grup);
+                    break; }
         case '7': kullanicilari_listele(); break;
         case '8': log_goster(LOG_DOSYASI); break;
         case '9': log_goster(BASARISIZ_LOG_DOSYASI); break;

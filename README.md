@@ -6,13 +6,35 @@ sanal dosyalar üzerinde C ile simüle eden komut satırı uygulaması.
 ## Derleme ve çalıştırma
 
 ```bash
-make          # derle
-make demo     # 16 erişim senaryosu ile chmod/chown denemelerini çalıştır
-make run      # etkileşimli menü
-make clean    # derlenen dosyayı, günlükleri ve sanal diski sil
+make             # derle
+make run         # parola ile giriş ve etkileşimli menü
+make demo        # 16 erişim senaryosu ile chmod/chown denemeleri
+make fork        # süreçler, mutex, semafor ve pipe
+make thread      # diski 4 thread ile tarama
+make sinyal      # SIGUSR1, SIGTERM ve SIGKILL
+make zamanla     # FCFS ve Round Robin karşılaştırması
+make kilitlenme  # deadlock ve çözümü
+make test        # tüm otomatik testler
+make clean       # derlenen dosyayı, günlükleri ve sanal diski sil
 ```
 
-Elle derlemek için: `gcc -Wall -Wextra -o dosya_izin src/dosya_izin_sistemi.c`
+Elle derlemek için: `gcc -Wall -Wextra -pthread -o dosya_izin src/*.c`
+
+`demo`, `zamanla` ve menü dışındaki modlar Linux veya macOS ister. Windows'ta WSL kullanın.
+
+## Giriş bilgileri
+
+Bunlar yalnızca simülasyon için demo parolalarıdır.
+
+| Kullanıcı | Parola |
+| --- | --- |
+| ahmet | `ahmet123` |
+| ayse | `ayse123` |
+| mehmet | `mehmet123` |
+| root | `root123` |
+
+Kodda parolanın kendisi değil, kullanıcı adıyla birlikte alınmış SHA-256 özeti durur.
+Üç hatalı denemede program kapanır, her deneme günlüğe yazılır.
 
 ## Özellikler
 
@@ -24,6 +46,8 @@ Elle derlemek için: `gcc -Wall -Wextra -o dosya_izin src/dosya_izin_sistemi.c`
 - Tüm erişim denemeleri `erisim.log`, reddedilenler ayrıca `basarisiz_erisimler.log` dosyasına yazılır
 - Dosya oluşturma (sahibi oluşturan, izin `0644`) ve silme (yalnızca sahip veya root)
 - Menüde yapılan değişiklikler `sanal_disk.img` dosyasında saklanır; `--demo` her zaman örnek veriyle başlar ve diske dokunmaz
+- Parola ile giriş; menüde her oturum ayrı bir süreçte çalışır
+- Çok süreçli mod: her kullanıcı `fork()` ile açılan ayrı bir süreçtir; diski mutex, oturum sayısını semafor denetler
 
 ## Dosya sistemi yapısı
 
@@ -50,28 +74,49 @@ Linux'taki gibi yalnızca ilk eşleşen kategori geçerlidir:
 
 Bit değerleri: r = 4, w = 2, x = 1.
 
+## İşletim sistemi konuları
+
+| Konu | Komut | Projedeki yeri |
+| --- | --- | --- |
+| Süreç (`fork`, `waitpid`) | `make fork`, `make run` | Her kullanıcı ve her menü oturumu ayrı süreçtir |
+| Paylaşımlı bellek (`mmap`) | `make fork`, `make run` | Sanal diski tüm süreçler ortak görür |
+| Mutex | `make fork`, `make thread` | Ortak veriye aynı anda tek süreç/thread erişir |
+| Semafor | `make fork` | Aynı anda en çok 2 kullanıcı oturum açar |
+| Pipe | `make fork` | Çocuk süreç başarılı/reddedilen sayısını ana sürece yollar |
+| Thread (`pthread_create`) | `make thread` | 4 thread diskin dolu bloklarını sayar, superblock ile karşılaştırır |
+| Sinyal (`kill`, `sigaction`) | `make sinyal` | SIGUSR1 durum sorar, SIGTERM düzgün kapatır, SIGKILL yakalanamaz |
+| CPU zamanlama | `make zamanla` | Aynı 4 iş FCFS ve Round Robin (dilim 2) ile sıralanır |
+| Kilitlenme (deadlock) | `make kilitlenme` | Ters sırada alınan iki kilit takılır, aynı sırada alınınca çözülür |
+
+`make fork` çıktısındaki sıra her çalıştırmada değişebilir. Demolar örnek veriyle başlar ve `sanal_disk.img` dosyasına dokunmaz.
+Kilitlenme demosunda beklemeye süre sınırı konmuştur. Sınır olmasa thread'ler sonsuza dek beklerdi.
+
 ## Kod yapısı
 
-`src/dosya_izin_sistemi.c` tek dosyadır:
+`src/dosya_izin_sistemi.c` ana programdır. `src/os_demolari.c` sinyal, zamanlama ve kilitlenmeyi, `src/parola.c` SHA-256 parola denetimini içerir.
+
+Ana programın bölümleri:
 
 | Bölüm | Fonksiyonlar |
 | --- | --- |
-| Veri yapıları | `Kullanici`, `Superblock`, `Inode`, `DizinGirdisi` |
+| Veri yapıları | `Disk`, `Kullanici`, `Superblock`, `Inode`, `DizinGirdisi` |
 | Dosya sistemi | `blok_ayir()`, `blok_birak()`, `inode_yaz()`, `inode_oku()`, `disk_bilgisi()` |
 | Dosya işlemleri | `create_file()`, `read_file()`, `write_file()`, `execute_file()`, `delete_file()`, `list_files()` |
 | Kalıcı kayıt | `disk_kaydet()`, `disk_yukle()`, `disk_dogrula()` |
 | Yetki denetimi | `yetki_kontrol()`, `erisim()`, `chmod_sim()`, `chown_sim()` |
+| Çok süreçli mod | `fork_demo()`, `kullanici_sureci()`, `oturum_degistir()`, `adim_calistir()` |
+| Thread | `thread_demo()`, `blok_tara()` |
+| Giriş ve oturum | `giris_yap()`, `parola_oku()`, `oturum_sureci()`, `oturum()` |
 | Günlükleme | `logla()`, `log_goster()` |
 | Arayüz | `menu()`, `demo()`, `ornek_veri()` |
 
 ## Katkı
 
 1. `main` dalından kendi dalını aç: `git checkout -b ozellik/<kisa-ad>`
-2. Değişikliği yap, `make demo` ile çalıştığını doğrula (derleme uyarısız olmalı).
+2. Değişikliği yap, `make test` ile çalıştığını doğrula (derleme uyarısız olmalı).
 3. Dalı gönder ve Pull Request aç; inceleme sonrası `main`'e birleştirilir.
 
 ## Geliştirme fikirleri
 
-- Kullanıcı ekleme ve kullanıcı tablosunu dosyaya kaydetmek
-- Parola ile giriş
-- Her kullanıcı için ayrı süreç (`fork`)
+- Kullanıcı ekleme, parola değiştirme ve kullanıcı tablosunu dosyaya kaydetmek
+- Menüde aynı anda birden fazla kullanıcı oturumu
